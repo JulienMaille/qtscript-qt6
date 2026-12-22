@@ -9,7 +9,7 @@
 set -euo pipefail
 
 base_branch="5.15.19"
-repository="https://invent.kde.org/qt/qt/qtscript.git"
+repository="https://github.com/qt/qtscript.git"
 
 source_dir=""
 include_tests=0

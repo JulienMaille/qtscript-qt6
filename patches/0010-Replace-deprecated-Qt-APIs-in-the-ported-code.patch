@@ -1,0 +1,312 @@
+From 9b5f06d9d31ddd6f484e4c7a88ccf6b4b859eae0 Mon Sep 17 00:00:00 2001
+From: QtScript Qt 6 patch set <qtscript-qt6@local.invalid>
+Date: Mon, 21 Dec 2026 21:43:45 +0000
+Subject: [PATCH] Replace deprecated Qt APIs in the ported code
+
+MSVC 2022 emits C4996 for every deprecated API the port still calls:
+QMetaType::typeFlags/type/typeName, QVariant::type/canConvert/convert
+with an int id, the QVariant::Type enum values, the Qt::UTC QDateTime
+constructor and QMouseEvent::globalPos. GCC 14 flags the same sites
+with -Wdeprecated-declarations, plus qHash returning size_t in Qt 6
+(qscriptstring.cpp) and a size_t negation in qscriptstaticscopeobject.cpp.
+
+Replacements keep the same semantics:
+- QMetaType::typeFlags(t) -> QMetaType(t).flags()
+- QMetaType::type(name)   -> QMetaType::fromName(name).id()
+- QMetaType::typeName(t)  -> QMetaType(t).name()
+- QVariant::canConvert(int)/convert(int) -> the QMetaType overloads
+- QVariant::type()/QVariant::Type switch -> typeId()/QMetaType types
+- QDateTime(..., Qt::UTC) -> QDateTime(..., QTimeZone::UTC)
+- QMouseEvent::globalPos() -> globalPosition().toPoint()
+- the QVariant::LastType (0xffffffff) sentinel check becomes == -1,
+  which is the same value and avoids the deprecated enum name
+---
+ src/script/api/qscriptcontextinfo.cpp         |  2 +-
+ src/script/api/qscriptengine.cpp              | 26 ++++++++++---------
+ src/script/api/qscriptengine_p.h              |  4 +--
+ src/script/api/qscriptstring.cpp              |  2 +-
+ src/script/bridge/qscriptqobject.cpp          | 12 ++++-----
+ .../bridge/qscriptstaticscopeobject.cpp       |  4 +--
+ src/script/bridge/qscriptvariant.cpp          | 18 ++++++-------
+ src/scripttools/debugging/qscriptedit.cpp     |  2 +-
+ 8 files changed, 36 insertions(+), 34 deletions(-)
+
+diff --git a/src/script/api/qscriptcontextinfo.cpp b/src/script/api/qscriptcontextinfo.cpp
+index d34e178..d608787 100644
+--- a/src/script/api/qscriptcontextinfo.cpp
++++ b/src/script/api/qscriptcontextinfo.cpp
+@@ -211,7 +211,7 @@ QScriptContextInfoPrivate::QScriptContextInfoPrivate(const QScriptContext *conte
+         functionStartLineNumber = body->lineNo();
+         functionEndLineNumber = body->lastLine();
+         for (size_t i = 0; i < body->parameterCount(); ++i)
+-            parameterNames.append(body->parameterName(i));
++            parameterNames.append(body->parameterName(int(i)));
+         // ### get the function name from the AST
+     } else if (callee && callee->inherits(&QScript::QtFunction::info)) {
+         functionType = QScriptContextInfo::QtFunction;
+diff --git a/src/script/api/qscriptengine.cpp b/src/script/api/qscriptengine.cpp
+index bb1ad7a..f176c8f 100644
+--- a/src/script/api/qscriptengine.cpp
++++ b/src/script/api/qscriptengine.cpp
+@@ -478,7 +478,7 @@ QDateTime MsToDateTime(JSC::ExecState *exec, qsreal t)
+     JSC::msToGregorianDateTime(exec, t, /*output UTC=*/true, tm);
+     int ms = MsFromTime(t);
+     QDateTime convertedUTC = QDateTime(QDate(tm.year + 1900, tm.month + 1, tm.monthDay),
+-                                       QTime(tm.hour, tm.minute, tm.second, ms), Qt::UTC);
++                                       QTime(tm.hour, tm.minute, tm.second, ms), QTimeZone::UTC);
+     return convertedUTC.toLocalTime();
+ }
+ 
+@@ -1069,20 +1069,22 @@ QScriptEnginePrivate::~QScriptEnginePrivate()
+ 
+ QVariant QScriptEnginePrivate::jscValueToVariant(JSC::ExecState *exec, JSC::JSValue value, int targetType)
+ {
+-    if (targetType == QMetaType::QVariant || uint(targetType) == QVariant::LastType)
++    // -1 is the QVariant::LastType (0xffffffff) sentinel from Qt 5; kept
++    // because the deprecated QVariant::Type spelling cannot be used here.
++    if (targetType == QMetaType::QVariant || targetType == -1)
+         return toVariant(exec, value);
+     QVariant v = QScript::createQVariant(targetType, nullptr);
+     if (convertValue(exec, value, targetType, v.data()))
+         return v;
+     if (isVariant(value)) {
+         v = variantValue(value);
+-        if (v.canConvert(targetType)) {
+-            v.convert(targetType);
++        if (v.canConvert(QMetaType(targetType))) {
++            v.convert(QMetaType(targetType));
+             return v;
+         }
+         QByteArray typeName = v.typeName();
+         if (typeName.endsWith('*')
+-            && (QMetaType::type(typeName.left(typeName.size()-1)) == targetType)) {
++            && (QMetaType::fromName(typeName.left(typeName.size()-1)).id() == targetType)) {
+             return QScript::createQVariant(targetType, *reinterpret_cast<void* *>(v.data()));
+         }
+     }
+@@ -1539,7 +1541,7 @@ JSC::JSValue QScriptEnginePrivate::newQObject(
+         while (meta) {
+             QByteArray typeString = meta->className();
+             typeString.append('*');
+-            int typeId = QMetaType::type(typeString);
++            int typeId = QMetaType::fromName(typeString).id();
+             if (typeId != 0) {
+                 JSC::JSValue proto = defaultPrototype(typeId);
+                 if (proto) {
+@@ -2861,7 +2863,7 @@ JSC::CallFrame *QScriptEnginePrivate::pushContext(JSC::CallFrame *exec, JSC::JSV
+         //We need to check if the Interpreter might have already created a frame for function called from JS.
+         JSC::Interpreter *interp = exec->interpreter();
+         JSC::Register *oldEnd = interp->registerFile().end();
+-        int argc = args.size() + 1; //add "this"
++        int argc = int(args.size()) + 1; //add "this"
+         JSC::Register *newEnd = oldEnd + argc + JSC::RegisterFile::CallFrameHeaderSize;
+         if (!interp->registerFile().grow(newEnd))
+             return 0; //### Stack overflow
+@@ -3182,7 +3184,7 @@ JSC::JSValue QScriptEnginePrivate::create(JSC::ExecState *exec, int type, const
+                 break;
+             }
+ #endif
+-            if (QMetaType::typeFlags(type) & QMetaType::PointerToQObject) {
++            if (QMetaType(type).flags() & QMetaType::PointerToQObject) {
+                 result = eng->newQObject(*reinterpret_cast<QObject* const *>(ptr));
+                 break;
+             }
+@@ -3206,7 +3208,7 @@ JSC::JSValue QScriptEnginePrivate::create(JSC::ExecState *exec, int type, const
+             }
+ 
+             else {
+-                QByteArray typeName = QMetaType::typeName(type);
++                QByteArray typeName = QMetaType(type).name();
+                 if (typeName.endsWith('*') && !*reinterpret_cast<void* const *>(ptr))
+                     return JSC::jsNull();
+                 else
+@@ -3353,13 +3355,13 @@ bool QScriptEnginePrivate::convertValue(JSC::ExecState *exec, JSC::JSValue value
+         break;
+     }
+ 
+-    QByteArray name = QMetaType::typeName(type);
++    QByteArray name = QMetaType(type).name();
+ #ifndef QT_NO_QOBJECT
+     if (convertToNativeQObject(exec, value, name, reinterpret_cast<void* *>(ptr)))
+         return true;
+ #endif
+     if (isVariant(value) && name.endsWith('*')) {
+-        int valueType = QMetaType::type(name.left(name.size()-1));
++        int valueType = QMetaType::fromName(name.left(name.size()-1)).id();
+         QVariant &var = variantValue(value);
+         if (valueType == var.userType()) {
+             *reinterpret_cast<void* *>(ptr) = var.data();
+@@ -3381,7 +3383,7 @@ bool QScriptEnginePrivate::convertValue(JSC::ExecState *exec, JSC::JSValue value
+                 }
+ #endif
+                 if (canCast) {
+-                    QByteArray varTypeName = QMetaType::typeName(var.userType());
++                    QByteArray varTypeName = QMetaType(var.userType()).name();
+                     if (varTypeName.endsWith('*'))
+                         *reinterpret_cast<void* *>(ptr) = *reinterpret_cast<void* *>(var.data());
+                     else
+diff --git a/src/script/api/qscriptengine_p.h b/src/script/api/qscriptengine_p.h
+index 6ff3421..b708c15 100644
+--- a/src/script/api/qscriptengine_p.h
++++ b/src/script/api/qscriptengine_p.h
+@@ -990,7 +990,7 @@ inline bool QScriptEnginePrivate::isQObject(JSC::JSValue value)
+         if (delegate->type() == QScriptObjectDelegate::Variant) {
+             QVariant var = variantValue(value);
+             int type = var.userType();
+-            if ((QMetaType::typeFlags(type) & QMetaType::PointerToQObject))
++            if ((QMetaType(type).flags() & QMetaType::PointerToQObject))
+                 return true;
+         }
+     }
+@@ -1099,7 +1099,7 @@ inline QObject *QScriptEnginePrivate::toQObject(JSC::ExecState *exec, JSC::JSVal
+         if (delegate->type() == QScriptObjectDelegate::Variant) {
+             QVariant var = variantValue(value);
+             int type = var.userType();
+-            if (QMetaType::typeFlags(type) & QMetaType::PointerToQObject)
++            if (QMetaType(type).flags() & QMetaType::PointerToQObject)
+                 return *reinterpret_cast<QObject* const *>(var.constData());
+         }
+     } else if (isObject(value) && value.inherits(&QScript::QScriptActivationObject::info)) {
+diff --git a/src/script/api/qscriptstring.cpp b/src/script/api/qscriptstring.cpp
+index 1623d92..4ef57b3 100644
+--- a/src/script/api/qscriptstring.cpp
++++ b/src/script/api/qscriptstring.cpp
+@@ -224,7 +224,7 @@ uint qHash(const QScriptString &key)
+     QScriptStringPrivate *d = QScriptStringPrivate::get(key);
+     if (!d)
+         return 0;
+-    return qHash(d->identifier.ustring().rep());
++    return uint(qHash(d->identifier.ustring().rep()));
+ }
+ 
+ QT_END_NAMESPACE
+diff --git a/src/script/bridge/qscriptqobject.cpp b/src/script/bridge/qscriptqobject.cpp
+index 277a6bc..9c4a918 100644
+--- a/src/script/bridge/qscriptqobject.cpp
++++ b/src/script/bridge/qscriptqobject.cpp
+@@ -386,7 +386,7 @@ QByteArray QScriptMetaType::name() const
+         return m_name;
+     else if (m_kind == Variant)
+         return "QVariant";
+-    return QMetaType::typeName(typeId());
++    return QMetaType(typeId()).name();
+ }
+ 
+ class QScriptMetaMethod
+@@ -521,7 +521,7 @@ static JSC::JSValue delegateQtMethod(JSC::ExecState *exec, QMetaMethod::MethodTy
+         // resolve argument types
+         for (int i = 0; i < parameterTypeNames.count(); ++i) {
+             QByteArray argTypeName = parameterTypeNames.at(i);
+-            int atype = QMetaType::type(argTypeName);
++            int atype = QMetaType::fromName(argTypeName).id();
+             if (atype == QMetaType::UnknownType) {
+                 int enumIndex = indexOfMetaEnum(meta, argTypeName);
+                 if (enumIndex != -1)
+@@ -594,9 +594,9 @@ static JSC::JSValue delegateQtMethod(JSC::ExecState *exec, QMetaMethod::MethodTy
+                     if (tid == -1)
+                         tid = argType.typeId();
+                     QVariant vv = QScriptEnginePrivate::variantValue(actual);
+-                    if (vv.canConvert(tid)) {
++                    if (vv.canConvert(QMetaType(tid))) {
+                         v = vv;
+-                        converted = v.convert(tid);
++                        converted = v.convert(QMetaType(tid));
+                         if (converted && (vv.userType() != tid))
+                             matchDistance += 10;
+                     } else {
+@@ -737,7 +737,7 @@ static JSC::JSValue delegateQtMethod(JSC::ExecState *exec, QMetaMethod::MethodTy
+                         // perfect
+                         break;
+                     default:
+-                        if (!(QMetaType::typeFlags(tid) & QMetaType::PointerToQObject))
++                        if (!(QMetaType(tid).flags() & QMetaType::PointerToQObject))
+                             matchDistance += 10;
+                         break;
+                     }
+@@ -2291,7 +2291,7 @@ void QObjectConnectionManager::execute(int slotIndex, void **argv)
+         // legacy name lookup used for dynamically registered types.
+         int argType = method.parameterMetaType(i).id();
+         if (argType == QMetaType::UnknownType)
+-            argType = QMetaType::type(typeName);
++            argType = QMetaType::fromName(typeName).id();
+         if (!argType) {
+             qWarning("QScriptEngine: Unable to handle unregistered datatype '%s' "
+                         "when invoking handler of signal %s::%s",
+diff --git a/src/script/bridge/qscriptstaticscopeobject.cpp b/src/script/bridge/qscriptstaticscopeobject.cpp
+index dda2abd..6205ad2 100644
+--- a/src/script/bridge/qscriptstaticscopeobject.cpp
++++ b/src/script/bridge/qscriptstaticscopeobject.cpp
+@@ -166,8 +166,8 @@ int QScriptStaticScopeObject::growRegisterArray(int count)
+     if (d_ptr()->registerArray)
+         memcpy(registerArray + count, d_ptr()->registerArray.get(), oldSize * sizeof(JSC::Register));
+     setRegisters(registerArray + newSize, registerArray);
+-    d_ptr()->registerArraySize = newSize;
+-    return -oldSize - 1;
++    d_ptr()->registerArraySize = int(newSize);
++    return -int(oldSize) - 1;
+ }
+ 
+ QT_END_NAMESPACE
+diff --git a/src/script/bridge/qscriptvariant.cpp b/src/script/bridge/qscriptvariant.cpp
+index c61d1c8..0f15d38 100644
+--- a/src/script/bridge/qscriptvariant.cpp
++++ b/src/script/bridge/qscriptvariant.cpp
+@@ -95,25 +95,25 @@ static JSC::JSValue JSC_HOST_CALL variantProtoFuncValueOf(JSC::ExecState *exec,
+     if (!delegate || (delegate->type() != QScriptObjectDelegate::Variant))
+         return throwError(exec, JSC::TypeError);
+     const QVariant &v = static_cast<QVariantDelegate*>(delegate)->value();
+-    switch (v.type()) {
+-    case QVariant::Invalid:
++    switch (v.typeId()) {
++    case QMetaType::UnknownType:
+         return JSC::jsUndefined();
+-    case QVariant::String:
++    case QMetaType::QString:
+         return JSC::jsString(exec, v.toString());
+ 
+-    case QVariant::Int:
++    case QMetaType::Int:
+         return JSC::jsNumber(exec, v.toInt());
+ 
+-    case QVariant::Bool:
++    case QMetaType::Bool:
+         return JSC::jsBoolean(v.toBool());
+ 
+-    case QVariant::Double:
++    case QMetaType::Double:
+         return JSC::jsNumber(exec, v.toDouble());
+ 
+-//    case QVariant::Char:
++//    case QMetaType::Char:
+ //        return JSC::jsNumber(exec, v.toChar().unicode());
+ 
+-    case QVariant::UInt:
++    case QMetaType::UInt:
+         return JSC::jsNumber(exec, v.toUInt());
+ 
+     default:
+@@ -137,7 +137,7 @@ static JSC::JSValue JSC_HOST_CALL variantProtoFuncToString(JSC::ExecState *exec,
+     JSC::JSValue value = variantProtoFuncValueOf(exec, callee, thisValue, args);
+     if (value.isObject()) {
+         result = v.toString();
+-        if (result.isEmpty() && !v.canConvert(QVariant::String))
++        if (result.isEmpty() && !v.canConvert(QMetaType(QMetaType::QString)))
+             result = QString::fromLatin1("QVariant(%0)").arg(QString::fromLatin1(v.typeName()));
+     } else {
+         result = value.toString(exec);
+diff --git a/src/scripttools/debugging/qscriptedit.cpp b/src/scripttools/debugging/qscriptedit.cpp
+index c012a76..ebd1d3a 100644
+--- a/src/scripttools/debugging/qscriptedit.cpp
++++ b/src/scripttools/debugging/qscriptedit.cpp
+@@ -433,7 +433,7 @@ void QScriptEdit::extraAreaMouseEvent(QMouseEvent *e)
+                 popup->addAction(m_breakpoints[lineNumber].enabled ? disableAct : enableAct);
+ //                popup->addAction(conditionAct);
+             }
+-            QAction *ret = popup->exec(e->globalPos());
++            QAction *ret = popup->exec(e->globalPosition().toPoint());
+             if (ret) {
+                 if (ret == toggleAct) {
+                     emit breakpointToggleRequest(lineNumber, !has);
+-- 
+2.47.3
+

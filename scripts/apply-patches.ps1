@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)]
     [string] $SourceDir,
 
-    [string] $Repository = 'https://invent.kde.org/qt/qt/qtscript.git',
+    [string] $Repository = 'https://github.com/qt/qtscript.git',
 
     [switch] $IncludePortedTests
 )
