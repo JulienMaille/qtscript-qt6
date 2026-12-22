@@ -2,7 +2,7 @@
 
 ## Upstream source
 
-- Repository: `https://invent.kde.org/qt/qt/qtscript.git`
+- Repository: `https://github.com/qt/qtscript.git`
 - Release branch: `5.15.19`
 
 The repository stores patches, not a snapshot of the upstream sources. The
